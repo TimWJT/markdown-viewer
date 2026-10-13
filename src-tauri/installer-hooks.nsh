@@ -8,10 +8,13 @@
 ; missing from that Settings list entirely and the user has no obvious way to
 ; pick it.
 
-!macro NSIS_HOOK_POSTINSTALL
+; Leave both finish-page boxes ("Create desktop shortcut", "Run Markdown
+; Viewer") unticked by default. This file is included before the template
+; builds its finish page, so these defines reach MUI_PAGE_FINISH.
+!define MUI_FINISHPAGE_SHOWREADME_NOTCHECKED
+!define MUI_FINISHPAGE_RUN_NOTCHECKED
 
-  ; --- desktop shortcut ---
-  CreateShortcut "$DESKTOP\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
+!macro NSIS_HOOK_POSTINSTALL
 
   ; --- application registration: puts us in the "Open with" list ---
   WriteRegStr SHCTX "Software\Classes\Applications\${MAINBINARYNAME}.exe" \
