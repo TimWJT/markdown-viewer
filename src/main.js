@@ -43,20 +43,54 @@ function renderMath() {
   while ((n = walker.nextNode())) nodes.push(n);
 
   for (const node of nodes) {
-    const src = node.nodeValue;
-    let html = null;
-    try {
-      html = src
-        .replace(MATH_BLOCK, (_, tex) => temml.renderToString(tex.trim(), { displayMode: true }))
-        .replace(MATH_INLINE, (_, tex) => temml.renderToString(tex.trim(), { displayMode: false }));
-    } catch {
-      continue;
-    }
-    if (html === src) continue;
-    const span = document.createElement('span');
-    span.innerHTML = DOMPurify.sanitize(html, { USE_PROFILES: { html: true, mathMl: true } });
-    node.parentNode.replaceChild(span, node);
+    let frag = null;
+    try { frag = mathFragment(node.nodeValue); } catch { continue; }
+    if (frag) node.parentNode.replaceChild(frag, node);
   }
+}
+
+/* Only what Temml emits: MathML, plus the span it uses for a parse error. Links,
+   forms and the rest of HTML are not math and must not come back through here. */
+const MATH_PURIFY = {
+  USE_PROFILES: { mathMl: true },
+  ADD_TAGS: ['span'],
+  ADD_ATTR: ['class', 'style'],
+  FORBID_ATTR: ['href'],
+};
+
+/**
+ * Split a text node's value into plain text and rendered math. The text around
+ * the math stays a text node: it is already-decoded source, so `&lt;a&gt;` in
+ * the markdown is the literal string `<a>` here and must never be parsed as HTML.
+ * @returns {DocumentFragment|null} null when the text holds no math.
+ */
+function mathFragment(src) {
+  const frag = document.createDocumentFragment();
+  let found = false;
+  const text = (s) => { if (s) frag.appendChild(document.createTextNode(s)); };
+  const math = (tex, displayMode) => {
+    const span = document.createElement('span');
+    span.innerHTML = DOMPurify.sanitize(temml.renderToString(tex.trim(), { displayMode }), MATH_PURIFY);
+    frag.appendChild(span);
+    found = true;
+  };
+  const inline = (s) => {
+    let last = 0;
+    for (const m of s.matchAll(MATH_INLINE)) {
+      text(s.slice(last, m.index));
+      math(m[1], false);
+      last = m.index + m[0].length;
+    }
+    text(s.slice(last));
+  };
+  let last = 0;
+  for (const m of src.matchAll(MATH_BLOCK)) {
+    inline(src.slice(last, m.index));
+    math(m[1], true);
+    last = m.index + m[0].length;
+  }
+  inline(src.slice(last));
+  return found ? frag : null;
 }
 
 /* ---------- mermaid ----------
@@ -817,6 +851,13 @@ function isAbsolutePath(p) {
   return /^([a-zA-Z]:[\\/]|[\\/]{1,2})/.test(p);
 }
 
+/* `\\host\share` or `//host/share`, and the `\\?\` / `\\.\` forms. Touching one
+   makes Windows open an SMB connection and send the user's NTLM hash to that
+   host, so a path the document itself names this way is never followed. */
+function isNetworkPath(p) {
+  return /^[\\/]{2}/.test(p);
+}
+
 /* Rewrite relative <img src> through Tauri's asset protocol; without this a
    README that embeds ./screenshot.png just shows a broken image. */
 function resolveImages() {
@@ -826,6 +867,7 @@ function resolveImages() {
     if (!raw || /^(https?:|data:|blob:|asset:|tauri:|file:)/i.test(raw)) return;
     let rel = raw;
     try { rel = decodeURIComponent(raw); } catch {}
+    if (isNetworkPath(rel)) return;
     const abs = isAbsolutePath(rel) ? rel : joinPath(state.docDir, rel);
     try { img.src = convertFileSrc(abs); } catch {}
   });
@@ -838,8 +880,7 @@ function resolveImages() {
    an href that resolves back to this app's own page — `index.html?file=<path>` —
    would make the boot code read an arbitrary local path, and same-origin
    navigation keeps the webview's IPC privileges. So nothing below is allowed to
-   reach default navigation except an in-page `#` anchor and, in a plain browser,
-   an `http(s)` link opened in a new tab. */
+   reach default navigation except an in-page `#` anchor. */
 const DOC_EXT = /\.(?:md|markdown|mdown|mkd|mdx|txt)$/i;
 const EXTERNAL_SCHEME = /^(?:https?|mailto|tel):/i;
 const ANY_SCHEME = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
@@ -864,19 +905,20 @@ function linkToLocalPath(path) {
   let p = path;
   if (/^file:/i.test(p)) {
     const u = resolveHref(p);
-    if (!u) return null;
+    if (!u || u.host) return null;
     p = decodeURIComponent(u.pathname);
     /* A Windows file URL is /C:/dir/file.md — the leading slash is not part of the path. */
     if (/^\/[a-zA-Z]:/.test(p)) p = p.slice(1);
   } else {
     try { p = decodeURIComponent(p); } catch {}
   }
+  if (isNetworkPath(p)) return null;
   if (isAbsolutePath(p)) return p;
   return state.docDir ? joinPath(state.docDir, p) : p;
 }
 
 /**
- * Classify an href so render() can cancel the click unconditionally.
+ * Classify an href so the document click router can cancel the click.
  * @returns {{kind:'anchor'|'top'|'external'|'doc'|'refuse'|'unsupported', path?:string}}
  */
 function classifyLink(href) {
@@ -904,6 +946,54 @@ function classifyLink(href) {
      by definition, so refuse it rather than guess. */
   return ANY_SCHEME.test(href) ? { kind: 'unsupported' } : { kind: 'refuse' };
 }
+
+/* One capture-phase listener routes every link in the document, rather than a
+   listener per `a[href]` added by render(). That also covers what render() would
+   never see: `<area>`, an SVG `<a xlink:href>`, and anything a later pass (math,
+   Mermaid) puts into the tree. */
+function linkHref(a) {
+  return a.getAttribute('href') ?? a.getAttribute('xlink:href');
+}
+
+els.doc.addEventListener('click', (e) => {
+  const a = e.target?.closest?.('a, area');
+  if (!a || !els.doc.contains(a)) return;
+  const href = linkHref(a);
+  if (href === null) return;
+  const route = classifyLink(href);
+  if (route.kind === 'anchor') {
+    const t = els.doc.querySelector('#' + CSS.escape(href.slice(1)));
+    if (t) { e.preventDefault(); scrollToEl(t); }
+    return;
+  }
+  e.preventDefault();
+  const current = captureRenderGuard();
+  if (route.kind === 'external') {
+    if (IS_TAURI) {
+      /* The webview refuses target=_blank, so hand the URL to the OS. */
+      openUrl(href).catch(() => { if (current()) toast('Could not open link'); });
+    } else {
+      try { window.open(href, '_blank', 'noopener'); }
+      catch { toast('Could not open link'); }
+    }
+    return;
+  }
+  if (route.kind === 'doc') {
+    if (IS_TAURI) openPath(route.path).catch(() => { if (current()) toast('Could not open that file'); });
+    else toast('Relative links only work in the desktop app');
+    return;
+  }
+  if (route.kind === 'top') { els.scroller.scrollTo({ top: 0, behavior: 'smooth' }); return; }
+  if (route.kind === 'refuse') toast('Blocked: that link points back at the app');
+  else toast('Cannot open that link');
+}, true);
+
+/* A form would submit by navigating the window — the same escape as a link.
+   The CSP's form-action 'none' blocks it too; this keeps the tab set intact. */
+els.doc.addEventListener('submit', (e) => {
+  e.preventDefault();
+  toast('Forms are not supported');
+}, true);
 
 function render(text) {
   renderRevision++;
@@ -956,53 +1046,6 @@ function render(text) {
       );
     });
     pre.appendChild(btn);
-  });
-
-  els.doc.querySelectorAll('a[href]').forEach((a) => {
-    const href = a.getAttribute('href') || '';
-    const route = classifyLink(href);
-    if (route.kind === 'anchor') {
-      a.addEventListener('click', (e) => {
-        const t = els.doc.querySelector('#' + CSS.escape(href.slice(1)));
-        if (t) { e.preventDefault(); scrollToEl(t); }
-      });
-      return;
-    }
-    if (route.kind === 'external') {
-      if (IS_TAURI) {
-        /* The webview refuses target=_blank, so hand the URL to the OS. */
-        a.addEventListener('click', (e) => {
-          e.preventDefault();
-          openUrl(href).catch(() => { if (current()) toast('Could not open link'); });
-        });
-      } else {
-        /* A plain browser can do this itself — but only for http(s); mailto: and
-           tel: still go through window.open so no href other than an in-page
-           anchor ever reaches default navigation. */
-        if (/^https?:/i.test(href)) {
-          a.target = '_blank';
-          a.rel = 'noopener noreferrer';
-          return;
-        }
-        a.addEventListener('click', (e) => {
-          e.preventDefault();
-          try { window.open(href, '_blank', 'noopener'); }
-          catch { if (current()) toast('Could not open link'); }
-        });
-      }
-      return;
-    }
-    a.addEventListener('click', (e) => {
-      e.preventDefault();
-      if (route.kind === 'doc') {
-        if (IS_TAURI) openPath(route.path).catch(() => { if (current()) toast('Could not open that file'); });
-        else if (current()) toast('Relative links only work in the desktop app');
-        return;
-      }
-      if (route.kind === 'top') { els.scroller.scrollTo({ top: 0, behavior: 'smooth' }); return; }
-      if (route.kind === 'refuse') toast('Blocked: that link points back at the app');
-      else toast('Cannot open that link');
-    });
   });
 
   renderMath();

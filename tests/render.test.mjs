@@ -29,10 +29,13 @@ const outline = h => h.element('#outline-list');
 const ids = h => JSON.parse(JSON.stringify(h.state.heads.map(x => x.id)));
 const titles = h => JSON.parse(JSON.stringify(h.state.heads.map(x => x.title)));
 
-/** Click an anchor the way a user would, and report what the click did. */
+/** Click an anchor the way a user would, and report what the click did. The
+ * router listens on #doc, and mini-dom does not bubble, so dispatch there. */
 function clickAnchor(anchor) {
-  const event = { defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
-  anchor.dispatch('click', event);
+  const event = { target: anchor, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+  let root = anchor;
+  while (root.parentNode) root = root.parentNode;
+  root.dispatch('click', event);
   return event;
 }
 
@@ -116,8 +119,9 @@ test('render: the link router classifies every shape the parser can produce', ()
   assert.deepEqual(openedPaths(h), ['notes/02.md']);
 
   /* Every remaining shape is intercepted, so no href reaches the webview. */
+  h.context.openUrl = async () => {};
   for (const text of ['external', 'mail', 'call']) {
-    assert.equal(byText.get(text).listeners.get('click').length, 1, `${text} is intercepted`);
+    assert.equal(clickAnchor(byText.get(text)).defaultPrevented, true, `${text} is intercepted`);
   }
   /* The raw-HTML javascript: href never even made it into the tree. */
   assert.equal(doc(h).querySelectorAll('a[href]').filter(a => a.getAttribute('href').startsWith('javascript')).length, 0);
@@ -155,6 +159,48 @@ test('render: a failed external open says so instead of failing silently', async
   clickAnchor(doc(h).querySelectorAll('a[href]')[0]);
   await settle();
   assert.equal(h.notices.at(-1), 'Could not open link');
+});
+
+test('render: <area> and SVG links are routed like any other link', () => {
+  const h = realHarness();
+  h.call('render', [
+    '<map name="m"><area shape="rect" coords="0,0,1,1" href="index.html?file=C:%5Cx.md" alt="area link"></map>',
+    '',
+    '<svg><a xlink:href="index.html?file=C:%5Cx.md"><text>svg link</text></a></svg>',
+  ].join('\n'));
+  const area = doc(h).querySelector('area');
+  const svgLink = doc(h).querySelector('svg a');
+  assert.ok(area && svgLink, 'both shapes survive the sanitiser, so both must be routed');
+  for (const target of [area, svgLink.querySelector('text')]) {
+    assert.equal(clickAnchor(target).defaultPrevented, true);
+    assert.equal(h.notices.at(-1), 'Blocked: that link points back at the app');
+  }
+  assert.deepEqual(openedPaths(h), []);
+});
+
+test('render: a form in the document cannot submit', () => {
+  const h = realHarness();
+  h.call('render', '<form action="index.html"><input type="hidden" name="file" value="C:/x.md"><button>go</button></form>\n');
+  const event = { target: doc(h).querySelector('form'), defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+  doc(h).dispatch('submit', event);
+  assert.equal(event.defaultPrevented, true);
+});
+
+test('render: text around math stays text, so escaped markup cannot become a link', () => {
+  const temml = { renderToString: (tex, { displayMode }) => `<math display="${displayMode ? 'block' : 'inline'}"><mi>${tex}</mi></math>` };
+  const h = realHarness({ temml });
+  h.call('render', '$x$ &lt;a href="index.html?file=C:/x.md"&gt;bad&lt;/a&gt; and 1 &lt; 2\n');
+  assert.equal(doc(h).querySelector('a'), null, 'no element was parsed out of the escaped text');
+  assert.match(doc(h).textContent, /<a href="index\.html\?file=C:\/x\.md">bad<\/a> and 1 < 2/);
+  assert.equal(doc(h).querySelectorAll('math').length, 1);
+});
+
+test('render: math output keeps MathML but loses links and HTML', () => {
+  const temml = { renderToString: () => '<math><mi href="index.html">x</mi></math><a href="index.html">bad</a><form></form>' };
+  const h = realHarness({ temml });
+  h.call('render', 'Inline $x$ here.\n');
+  assert.equal(doc(h).querySelectorAll('math').length, 1);
+  assert.equal(doc(h).querySelector('a, form, [href]'), null);
 });
 
 test('render: an in-page anchor scrolls to the heading it names', () => {

@@ -10,7 +10,11 @@ rust-version = "1.77.2"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["protocol-asset"] }
+# No "protocol-asset": main.rs serves the `asset` scheme itself, so a network
+# path is refused before the filesystem is touched.
+tauri = { version = "2", features = [] }
+# Already in the tree via tauri; used to decode asset:// request paths.
+percent-encoding = "2"
 # generate_context! embeds the plugins block from tauri.conf.json as JSON, so
 # serde_json has to be a direct dependency of this crate.
 serde_json = "1"

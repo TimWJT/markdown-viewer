@@ -39,7 +39,7 @@ class DomTextNode extends DomNode {
   }
 }
 
-export function createHarness({ native = true, saved = {}, rawSaved = {}, label = 'main', search = '', invoke, checkUpdate, listen, allowNewWindows = false, marked, dompurify, footnote = null } = {}) {
+export function createHarness({ native = true, saved = {}, rawSaved = {}, label = 'main', search = '', invoke, checkUpdate, listen, allowNewWindows = false, marked, dompurify, footnote = null, temml = null } = {}) {
   const nodes = new Map();
   const document = new FakeNode('document');
   const element = selector => {
@@ -116,7 +116,7 @@ export function createHarness({ native = true, saved = {}, rawSaved = {}, label 
     // real DOMPurify, or a stand-in, through the options above.
     marked: marked || { setOptions() {}, use() {}, parse: text => text },
     markedFootnote: footnote || (() => ({})), DOMPurify: dompurify || { sanitize: html => html },
-    hljs: { highlightElement() {} }, temml: { renderToString: () => { throw new Error('No math fixtures'); } },
+    hljs: { highlightElement() {} }, temml: temml || { renderToString: () => { throw new Error('No math fixtures'); } },
     invoke: async (command, args) => {
       calls.push({ command, ...args });
       if (invoke) return invoke(command, args);

@@ -50,7 +50,15 @@
   ; Clean uninstall by default. The confirm page's box is relabelled "Keep my
   ; settings" (nsis/English.nsh), and Tauri deletes app data when the box state
   ; is 1, so invert it here. Updates (/UPDATE) never delete app data.
-  ${If} $UpdateMode <> 1
+  ;
+  ; Nor does an upgrade by running a newer installer: its default "uninstall
+  ; first" runs this uninstaller without /UPDATE, often passive (/P, no confirm
+  ; page, so the box is never seen). The installer runs it in place with _?=,
+  ; so $EXEDIR is the install folder; an uninstall the user starts copies
+  ; itself to %TEMP% first, so $EXEDIR differs there. StrCmp ignores case.
+  ${If} $EXEDIR == $INSTDIR
+    StrCpy $DeleteAppDataCheckboxState 0
+  ${ElseIf} $UpdateMode <> 1
     ${If} $DeleteAppDataCheckboxState = 1
       StrCpy $DeleteAppDataCheckboxState 0
     ${Else}

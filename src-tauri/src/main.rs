@@ -8,6 +8,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::collections::{HashSet, VecDeque};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::{mpsc, Mutex};
 use std::time::UNIX_EPOCH;
 
@@ -537,6 +538,153 @@ async fn print_windows(window: tauri::WebviewWindow) -> Result<(), String> {
         .map_err(|e| e.to_string())?
 }
 
+// Local images. This replaces Tauri's built-in `asset` protocol, which touches
+// the filesystem (is_symlink, exists, canonicalize) before it checks the scope.
+// For a `\\host\share` path that is an SMB connection, which leaks the user's
+// NTLM hash to whatever host a hostile document names, and it runs on the UI
+// thread on Windows, so an unreachable host freezes the app. Here the path is
+// checked lexically first, and nothing that is not a local path under the home
+// folder ever reaches std::fs. Same scheme name, so convertFileSrc() and the CSP
+// are unchanged.
+
+fn same_component(a: Component<'_>, b: Component<'_>) -> bool {
+    if cfg!(windows) {
+        a.as_os_str().to_string_lossy().to_lowercase()
+            == b.as_os_str().to_string_lossy().to_lowercase()
+    } else {
+        a == b
+    }
+}
+
+fn is_under(path: &Path, root: &Path) -> bool {
+    let mut path = path.components();
+    root.components()
+        .all(|r| path.next().is_some_and(|p| same_component(p, r)))
+}
+
+/// The absolute local path `raw` names, with `.` and `..` resolved without
+/// touching the disk, or None if it is relative, a network or device path, or
+/// outside `home`.
+fn local_image_path(raw: &str, home: &Path) -> Option<PathBuf> {
+    // UNC (`\\host\share`, `//host/share`), verbatim (`\\?\`) and device (`\\.\`).
+    let b = raw.as_bytes();
+    if b.len() >= 2 && matches!(b[0], b'\\' | b'/') && matches!(b[1], b'\\' | b'/') {
+        return None;
+    }
+    let mut out = PathBuf::new();
+    for c in Path::new(raw).components() {
+        match c {
+            Component::Prefix(p) if matches!(p.kind(), Prefix::Disk(_)) => out.push(c),
+            Component::Prefix(_) => return None,
+            Component::RootDir => out.push(c),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(s) => out.push(s),
+        }
+    }
+    (out.is_absolute() && is_under(&out, home)).then_some(out)
+}
+
+fn image_mime(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg" | "jfif") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("avif") => "image/avif",
+        Some("svg") => "image/svg+xml",
+        Some("bmp") => "image/bmp",
+        Some("ico") => "image/x-icon",
+        _ => "application/octet-stream",
+    }
+}
+
+fn asset_response(uri_path: &str, home: Option<PathBuf>) -> tauri::http::Response<Vec<u8>> {
+    let status = |code: u16| {
+        tauri::http::Response::builder()
+            .status(code)
+            .body(Vec::new())
+            .expect("static response is valid")
+    };
+    let raw = percent_encoding::percent_decode_str(uri_path.trim_start_matches('/'))
+        .decode_utf8_lossy()
+        .into_owned();
+    let Some(home) = home else { return status(403) };
+    let Some(path) = local_image_path(&raw, &home) else {
+        return status(403);
+    };
+    // Only now touch the disk, and re-check after symlinks are resolved so a
+    // link inside the home folder cannot point out of it.
+    let (Ok(real), Ok(real_home)) = (std::fs::canonicalize(&path), std::fs::canonicalize(&home))
+    else {
+        return status(404);
+    };
+    if !is_under(&real, &real_home) {
+        return status(403);
+    }
+    match std::fs::read(&real) {
+        Ok(bytes) => tauri::http::Response::builder()
+            .header("Content-Type", image_mime(&real))
+            .body(bytes)
+            .expect("image response is valid"),
+        Err(_) => status(404),
+    }
+}
+
+#[cfg(test)]
+mod asset_tests {
+    use super::*;
+
+    fn home() -> PathBuf {
+        if cfg!(windows) {
+            PathBuf::from(r"C:\Users\Tim")
+        } else {
+            PathBuf::from("/home/tim")
+        }
+    }
+
+    #[test]
+    fn network_and_device_paths_are_refused_before_any_disk_access() {
+        for raw in [
+            r"\\evil\share\x.png",
+            "//evil/share/x.png",
+            r"\/evil/share/x.png",
+            r"\\?\C:\Users\Tim\x.png",
+            r"\\.\C:\Users\Tim\x.png",
+            r"\\?\UNC\evil\share\x.png",
+        ] {
+            assert_eq!(local_image_path(raw, &home()), None, "{raw}");
+        }
+    }
+
+    #[test]
+    fn only_absolute_paths_under_home_are_allowed() {
+        assert_eq!(local_image_path("x.png", &home()), None);
+        if cfg!(windows) {
+            assert_eq!(
+                local_image_path(r"c:\users\tim\docs\..\pics\x.png", &home()),
+                Some(PathBuf::from(r"c:\users\tim\pics\x.png"))
+            );
+            assert_eq!(local_image_path(r"C:\Users\Tim\..\Other\x.png", &home()), None);
+            assert_eq!(local_image_path(r"C:\Users\Timothy\x.png", &home()), None);
+            assert_eq!(local_image_path(r"D:\Users\Tim\x.png", &home()), None);
+        } else {
+            assert_eq!(
+                local_image_path("/home/tim/docs/../pics/x.png", &home()),
+                Some(PathBuf::from("/home/tim/pics/x.png"))
+            );
+            assert_eq!(local_image_path("/home/tim/../other/x.png", &home()), None);
+            assert_eq!(local_image_path("/home/timothy/x.png", &home()), None);
+        }
+    }
+}
+
 fn main() {
     let initial = first_file_arg(std::env::args());
     let (open_sender, open_receiver) = mpsc::channel();
@@ -558,6 +706,13 @@ fn main() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_window_state::Builder::default().build())
         .plugin(tauri_plugin_process::init())
+        .register_asynchronous_uri_scheme_protocol("asset", |ctx, request, responder| {
+            let home = ctx.app_handle().path().home_dir().ok();
+            let uri_path = request.uri().path().to_owned();
+            tauri::async_runtime::spawn_blocking(move || {
+                responder.respond(asset_response(&uri_path, home));
+            });
+        })
         .on_window_event(|window, event| {
             // The frontend closes a single window with destroy(), which skips
             // this. A native close request (title bar, Alt+F4) quits the whole
@@ -618,6 +773,24 @@ fn main() {
             claim_external_open,
             print_windows
         ])
-        .run(tauri::generate_context!())
-        .expect("failed to start Markdown Viewer");
+        .build(tauri::generate_context!())
+        .expect("failed to start Markdown Viewer")
+        .run(|_app, _event| {
+            // macOS never passes a double-clicked document as an argument, on
+            // first launch or later: it arrives here as an Apple Event, and goes
+            // through the same router as a second launch on Windows.
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Opened { urls } = _event {
+                for path in urls.into_iter().filter_map(|url| url.to_file_path().ok()) {
+                    let path = path.to_string_lossy().into_owned();
+                    if let Err(error) = _app
+                        .state::<ExternalOpens>()
+                        .0
+                        .send(OpenMessage::Open(Some(path)))
+                    {
+                        eprintln!("could not queue external file open: {error}");
+                    }
+                }
+            }
+        });
 }
