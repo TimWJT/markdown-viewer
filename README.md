@@ -2,7 +2,7 @@
 
 A markdown **viewer**. Not an editor, not a vault, not a note system. It renders a `.md` file, lets you zoom, and stays out of the way.
 
-The whole UI is one self-contained HTML file — parser, sanitiser, syntax highlighting, math and styles all inlined. No network requests, ever. Your files never leave the machine.
+The whole UI is one self-contained HTML file — parser, sanitiser, syntax highlighting, math and styles all inlined. Your files never leave the machine. The standalone HTML makes no network requests at all (its built-in security policy blocks even remote images in a document); the desktop app's only one is the update check on GitHub, which you can turn off in Settings.
 
 ## Download
 
@@ -17,7 +17,7 @@ On that page, open **Assets** and pick **one** file — the rest can be ignored:
 | **Mac with Intel** | **`_x64.dmg`** |
 | **Linux** (Ubuntu, Debian, Mint) | **`.deb`** |
 | **Linux** (any other) | **`.AppImage`** |
-| **No install** — runs in any browser | **`Markdown.Viewer.html`** (532 KB) |
+| **No install** — runs in any browser | **`Markdown.Viewer.html`** (535 KB) |
 
 Not sure which Mac you have? Apple menu → **About This Mac**. "Chip: Apple M…" means Apple silicon; "Processor: Intel" means Intel.
 
@@ -86,7 +86,7 @@ Opens files by drag-and-drop, the Open button, or pasting markdown straight from
 | Key | Action |
 |-----|--------|
 | `Ctrl` `O` | Open a file |
-| `Ctrl` `+` / `Ctrl` `-` | Zoom in / out |
+| `Ctrl` `+` / `Ctrl` `-` | Zoom in / out (`+`/`=` and `-` on their own work too) |
 | `Ctrl` `0` | Reset zoom to 100% |
 | `Ctrl` `9` | Fit width |
 | `[` / `]` | Previous / next file in the folder |

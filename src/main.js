@@ -152,6 +152,11 @@ function initMermaidTheme(mermaid) {
   mermaid.initialize({
     startOnLoad: false,
     securityLevel: 'strict',
+    /* Plain SVG <text> labels. By default flowchart, class, state, ER and
+       mindmap labels are HTML inside <foreignObject>, which the DOMPurify pass
+       in renderMermaid strips — every one of those diagrams showed empty boxes. */
+    htmlLabels: false,
+    flowchart: { htmlLabels: false },
     theme: (explicit === 'dark' || (!explicit && dark)) ? 'dark' : 'default',
   });
 }
@@ -188,7 +193,12 @@ async function renderMermaid() {
          disables htmlLabels, so no foreignObject is produced — but diagram
          markup is still foreign content heading for this document. */
       figure.innerHTML = DOMPurify.sanitize(svg, { USE_PROFILES: { svg: true, svgFilters: true } });
+      /* A diagram is a different height from its source block; keep whatever
+         the reader is looking at in place as it swaps in. */
+      const place = captureAnchor();
       code.parentElement.replaceWith(figure);
+      measure(false);
+      restoreAnchor(place);
     } catch {
       if (!current()) return;
       /* invalid diagram: keep the source visible rather than blanking it */
@@ -201,6 +211,7 @@ async function renderMermaid() {
 async function refreshMermaidTheme() {
   const figures = [...els.doc.querySelectorAll('.mermaid-figure[data-source]')];
   if (!figures.length || !window.__mermaid) return;
+  const place = captureAnchor();
   for (const fig of figures) {
     const pre = document.createElement('pre');
     const code = document.createElement('code');
@@ -209,11 +220,22 @@ async function refreshMermaidTheme() {
     pre.appendChild(code);
     fig.replaceWith(pre);
   }
+  measure(false);
+  restoreAnchor(place);
   await renderMermaid();
 }
 
 const root = document.documentElement;
-const $ = (s) => document.querySelector(s);
+/* App chrome lookups skip the rendered document. #doc comes before the find bar,
+   settings and update banner in the page, so a plain querySelector would hand
+   back an author's <div id="settings"> instead of the real control. */
+const $ = (s) => {
+  const doc = document.querySelector('#doc');
+  for (const el of document.querySelectorAll(s)) {
+    if (!doc || el === doc || !doc.contains(el)) return el;
+  }
+  return null;
+};
 
 const els = {
   bar: $('#bar'),
@@ -285,13 +307,19 @@ const store = {
   set(k, v) { try { localStorage.setItem('mdv.' + k, JSON.stringify(v)); } catch {} },
 };
 
+let idbConn = null;
 function idb() {
-  return new Promise((res, rej) => {
-    const r = indexedDB.open('mdv', 1);
-    r.onupgradeneeded = () => r.result.createObjectStore('kv');
-    r.onsuccess = () => res(r.result);
-    r.onerror = () => rej(r.error);
-  });
+  if (!idbConn) {
+    idbConn = new Promise((res, rej) => {
+      const r = indexedDB.open('mdv', 1);
+      r.onupgradeneeded = () => r.result.createObjectStore('kv');
+      r.onsuccess = () => res(r.result);
+      r.onerror = () => rej(r.error);
+    });
+    /* A failed open is retried next time rather than cached. */
+    idbConn.catch(() => { idbConn = null; });
+  }
+  return idbConn;
 }
 async function idbSet(k, v) {
   const db = await idb();
@@ -314,9 +342,10 @@ async function idbGet(k) {
 
 /* ---------- settings ---------- */
 /* WHEEL_BASE is the per-delta-unit exponent at speed 1×. A mouse wheel notch
-   is deltaY 100, so 0.0022 lands on ~25% per notch — roughly a browser step.
-   Trackpad pinch arrives as many small deltas and stays smooth at any speed. */
-const WHEEL_BASE = 0.0022;
+   is deltaY 100, so 0.0033 lands on ~39% per notch (1.5× the old 0.0022,
+   which felt slow). Trackpad pinch arrives as many small deltas and stays
+   smooth at any speed. */
+const WHEEL_BASE = 0.0033;
 const DEFAULTS = { zoomSpeed: 1, textSize: 17, lineHeight: 1.68, invertZoom: false, openIn: 'tab', closeScope: 'tab', restoreTabs: false, updateOnStart: true };
 let cfg = Object.assign({}, DEFAULTS, store.get('cfg', {}) || {});
 
@@ -350,6 +379,7 @@ function applyCfg({ remeasure = true, save = true, changed = null } = {}) {
   /* Default on, so anything but an explicit `false` keeps today's behaviour. */
   cfg.updateOnStart = cfg.updateOnStart !== false;
 
+  const place = remeasure ? captureAnchor() : null;   // before text size / line height reflow
   root.style.setProperty('--base-size', cfg.textSize + 'px');
   root.style.setProperty('--line-height', String(cfg.lineHeight));
 
@@ -378,7 +408,7 @@ function applyCfg({ remeasure = true, save = true, changed = null } = {}) {
   $('#cfg-lineheight-val').textContent = cfg.lineHeight.toFixed(2);
 
   if (save) saveCfgFields(changed || Object.keys(cfg));
-  if (remeasure) measure();
+  if (remeasure) measure(place || undefined);
 }
 
 function settingsOpen() { return $('#settings').classList.contains('on'); }
@@ -540,7 +570,58 @@ function clampScale(s) { return Math.min(MAX_SCALE, Math.max(MIN_SCALE, s)); }
  *  the viewport, or a layout-affecting setting changes — never on zoom. */
 let lastAvail = -1;
 
-function measure() {
+/* ---------- reading place ----------
+   A re-layout (width, font, text size, window resize, a diagram swapping in)
+   changes how tall everything above the reader is, so a pixel scrollTop lands
+   somewhere else. Remember the top-level block at the top of the viewport and
+   how far into it the reader is instead, which survives any re-layout and any
+   zoom level. */
+function captureAnchor() {
+  try {
+    if (els.scroller.scrollTop < 1) return null;   // at the top: stay at the top
+    const top = els.scroller.getBoundingClientRect().top;
+    const kids = els.doc.children;
+    for (let i = 0; i < kids.length; i++) {
+      const r = kids[i].getBoundingClientRect?.();
+      if (r && r.bottom > top) {
+        return { index: i, frac: r.height ? Math.max(0, (top - r.top) / r.height) : 0 };
+      }
+    }
+  } catch {}
+  return null;
+}
+
+/* Programmatic scrolls (zoom anchoring, keeping the reading place) are not the
+   reader scrolling, so the toolbar must not hide or show because of them. A
+   short time window, not the exact offset: WebView2 reports a slightly
+   different scrollTop in the scroll event than the one just written. */
+const QUIET_SCROLL_MS = 150;
+let quietScrollUntil = 0;
+
+function setScrollQuietly(top, left) {
+  els.scroller.classList.add('instant');
+  if (left != null) els.scroller.scrollLeft = left;
+  els.scroller.scrollTop = top;
+  els.scroller.classList.remove('instant');
+  quietScrollUntil = performance.now() + QUIET_SCROLL_MS;
+}
+
+function restoreAnchor(a) {
+  if (!a) return;
+  try {
+    const el = els.doc.children[a.index];
+    if (!el || !el.getBoundingClientRect) return;
+    const top = els.scroller.getBoundingClientRect().top;
+    const r = el.getBoundingClientRect();
+    const delta = r.top + a.frac * r.height - top;
+    if (Math.abs(delta) >= 0.5) setScrollQuietly(els.scroller.scrollTop + delta);
+  } catch {}
+}
+
+/** @param keep  false when the content itself was just replaced, so there is
+ *               no earlier place to hold on to; a place from captureAnchor()
+ *               when the caller changed layout styles before calling. */
+function measure(keep) {
   if (measuring) return;
   const avail = els.scroller.clientWidth;
 
@@ -550,6 +631,9 @@ function measure() {
      suspended while hidden and fires as soon as the window appears. */
   if (!avail) { scheduleMeasure(); return; }
 
+  const place = keep === false ? null
+    : (keep && typeof keep === 'object') ? keep
+    : captureAnchor();
   measuring = true;
   lastAvail = avail;
   els.doc.style.transform = 'none';
@@ -558,6 +642,7 @@ function measure() {
   natH = els.doc.offsetHeight;
   measuring = false;
   paint();
+  restoreAnchor(place);
 }
 
 /* Belt and braces for the same problem: re-measure whenever the window
@@ -592,18 +677,16 @@ function zoomTo(next, clientX, clientY) {
   const vx = clientX == null ? rect.width / 2 : Math.min(rect.width, Math.max(0, clientX - rect.left));
   const vy = clientY == null ? rect.height / 2 : Math.min(rect.height, Math.max(0, clientY - rect.top));
 
+  const topPad = els.canvas.offsetTop || 0;
   const cx = els.scroller.scrollLeft + vx;
-  const cy = els.scroller.scrollTop + vy;
+  const cy = els.scroller.scrollTop + vy - topPad;
   const leftBefore = docLeft;
   const ratio = next / scale;
 
   scale = next;
   paint();
 
-  els.scroller.classList.add('instant');
-  els.scroller.scrollLeft = (cx - leftBefore) * ratio + docLeft - vx;
-  els.scroller.scrollTop = cy * ratio - vy;
-  els.scroller.classList.remove('instant');
+  setScrollQuietly(cy * ratio + topPad - vy, (cx - leftBefore) * ratio + docLeft - vx);
 
   persistZoom();
 }
@@ -622,6 +705,7 @@ let tween = 0;
 
 function zoomAnimated(target) {
   cancelAnimationFrame(tween);
+  cancelZoomEase();
   const from = scale;
   const to = clampScale(target);
   if (Math.abs(to - from) < 0.0001) return;
@@ -670,8 +754,54 @@ window.addEventListener('wheel', (e) => {
   e.preventDefault();
   cancelAnimationFrame(tween);
   const dir = cfg.invertZoom ? 1 : -1;
-  zoomTo(scale * Math.exp(dir * e.deltaY * WHEEL_BASE * cfg.zoomSpeed), e.clientX, e.clientY);
+  const from = zoomTarget ? zoomTarget.scale : scale;
+  easeZoomTo(from * Math.exp(dir * e.deltaY * WHEEL_BASE * cfg.zoomSpeed), e.clientX, e.clientY);
 }, { passive: false, capture: true });
+
+/* ---------- eased wheel / pinch zoom ----------
+   A Windows trackpad pinch arrives about every 6 ms, but unevenly: measured on
+   a 165 Hz screen, 44% of frames during a pinch got no event at all, and the
+   per-event deltas wobble (-0.75, -0.53, -0.94, -0.41…). Applying each event
+   directly made the page step on some frames and stand still on others —
+   visible judder. Instead each event moves a target, and every frame eases the
+   real scale part of the way there (in log space, so in and out feel alike).
+   That costs ~25 ms of lag and gives one even step per frame, which is what
+   browsers' own pinch does. A mouse wheel notch becomes a short glide. */
+const ZOOM_EASE_MS = 25;
+let zoomTarget = null;      // { scale, x, y } while easing
+let zoomEaseRaf = 0;
+let zoomEaseLast = 0;
+
+function easeZoomTo(target, clientX, clientY) {
+  zoomTarget = { scale: clampScale(target), x: clientX, y: clientY };
+  if (!zoomEaseRaf) {
+    zoomEaseLast = 0;
+    zoomEaseRaf = requestAnimationFrame(stepZoomEase);
+  }
+}
+
+function cancelZoomEase() {
+  cancelAnimationFrame(zoomEaseRaf);
+  zoomEaseRaf = 0;
+  zoomTarget = null;
+}
+
+function stepZoomEase(t) {
+  zoomEaseRaf = 0;
+  const z = zoomTarget;
+  if (!z) return;
+  /* First frame, or a timestamp that does not advance: assume one frame. */
+  const dt = zoomEaseLast && t > zoomEaseLast ? Math.min(50, t - zoomEaseLast) : 6;
+  zoomEaseLast = t;
+  const k = 1 - Math.exp(-dt / ZOOM_EASE_MS);
+  const next = Math.exp(Math.log(scale) + (Math.log(z.scale) - Math.log(scale)) * k);
+  /* Snap once what is left is invisible — and before a step would fall under
+     zoomTo's own no-op threshold, which would stall the ease short of target. */
+  const done = Math.abs(z.scale - next) < 0.001 || Math.abs(next - scale) < 0.0002;
+  zoomTo(done ? z.scale : next, z.x, z.y);
+  if (done) { zoomTarget = null; return; }
+  zoomEaseRaf = requestAnimationFrame(stepZoomEase);
+}
 
 /* ---------- pinch, the other ways it arrives ----------
    ctrl+wheel above covers Chromium's synthesized trackpad pinch. Two more
@@ -708,6 +838,7 @@ els.scroller.addEventListener('pointermove', (e) => {
   if (livePointers.size !== 2 || !pinchStartDist) return;
   e.preventDefault();
   cancelAnimationFrame(tween);
+  cancelZoomEase();
   const c = pinchCentre();
   zoomTo(pinchStartScale * (pinchDistance() / pinchStartDist), c.x, c.y);
 }, { passive: false });
@@ -728,6 +859,7 @@ window.addEventListener('gesturestart', (e) => {
 window.addEventListener('gesturechange', (e) => {
   e.preventDefault();
   cancelAnimationFrame(tween);
+  cancelZoomEase();
   zoomTo(gestureStartScale * e.scale, e.clientX, e.clientY);
 }, { passive: false });
 window.addEventListener('gestureend', (e) => e.preventDefault(), { passive: false });
@@ -841,8 +973,10 @@ function joinPath(dir, rel) {
   const parts = dir.split(/[\\/]/).filter((p, i) => p !== '' || i === 0);
   for (const seg of rel.split(/[\\/]/)) {
     if (!seg || seg === '.') continue;
-    if (seg === '..') parts.pop();
-    else parts.push(seg);
+    if (seg === '..') {
+      /* Stop at the root: "C:" or the empty segment before a POSIX "/". */
+      if (!(parts.length === 1 && (parts[0] === '' || /^[a-zA-Z]:$/.test(parts[0])))) parts.pop();
+    } else parts.push(seg);
   }
   return parts.join(sep);
 }
@@ -995,11 +1129,19 @@ els.doc.addEventListener('submit', (e) => {
   toast('Forms are not supported');
 }, true);
 
+/* <style> in a document would restyle the app around it (hide the toolbar, cover
+   the find bar), and form controls do nothing here. Task-list checkboxes are
+   <input>, so inputs stay. */
+const DOC_PURIFY = {
+  ADD_ATTR: ['target', 'id'],
+  FORBID_TAGS: ['style', 'form', 'button', 'textarea', 'select'],
+};
+
 function render(text) {
   renderRevision++;
   const current = captureRenderGuard();
   const dirty = marked.parse(stripFrontMatter(text));
-  els.doc.innerHTML = DOMPurify.sanitize(dirty, { ADD_ATTR: ['target', 'id'] });
+  els.doc.innerHTML = DOMPurify.sanitize(dirty, DOC_PURIFY);
 
   const used = new Set();
   /* The marked-footnote plugin injects its own `<h2 id="footnote-label" class="sr-only">Footnotes</h2>`
@@ -1062,7 +1204,7 @@ function render(text) {
 
   buildOutline();
   updateDocMeta(text);
-  measure();
+  measure(false);
   /* Diagrams finish after this call returns; the catch keeps a failure here
      from becoming an unhandled rejection. */
   renderMermaid().catch(() => {});
@@ -1086,7 +1228,7 @@ function scheduleMeasure() {
 
 /* scrollIntoView is unreliable on transformed content — compute it instead */
 function scrollToEl(el) {
-  const top = el.offsetTop * scale - 60;
+  const top = (els.canvas.offsetTop || 0) + el.offsetTop * scale - 60;
   els.scroller.scrollTo({ top: Math.max(0, top), behavior: 'smooth' });
 }
 
@@ -1117,12 +1259,15 @@ function buildOutline() {
 function setDoc(text, resetScroll) {
   const keep = resetScroll ? 0 : els.scroller.scrollTop;
   const keepLeft = resetScroll ? 0 : els.scroller.scrollLeft;
+  const place = resetScroll ? null : captureAnchor();
   state.text = text;
   render(text);
   els.empty.classList.add('gone');
   els.scroller.classList.add('instant');
   els.scroller.scrollTop = keep;
   els.scroller.scrollLeft = keepLeft;
+  restoreAnchor(place);
+  els.scroller.classList.add('instant');
   const current = captureRenderGuard();
   requestAnimationFrame(() => { if (current()) els.scroller.classList.remove('instant'); });
   /* The native shell reopens by path, so caching the text there is dead weight
@@ -1165,7 +1310,19 @@ function updateTitle() {
 /** Browser path: a File (and optionally a handle) rather than a native path. */
 async function loadFile(file, handle) {
   const text = await file.text();
-  const existing = tabs.find((t) => !t.path && t.name === file.name);
+  /* Re-opening the same file refreshes its tab. With file handles we can tell two
+     README.md files apart; without them (drag-and-drop, the file input) the name
+     is all there is. */
+  let existing = null;
+  for (const t of tabs) {
+    if (t.path || t.name !== file.name) continue;
+    if (handle && t.handle && typeof handle.isSameEntry === 'function') {
+      try { if (await handle.isSameEntry(t.handle)) { existing = t; break; } } catch {}
+      continue;
+    }
+    existing = t;
+    break;
+  }
   if (existing) {
     existing.text = text;
     existing.lastModified = file.lastModified;
@@ -1213,6 +1370,8 @@ async function openHandle(h) {
 function dirOf(path, name) {
   let dir = path.slice(0, Math.max(0, path.length - name.length - 1)) || null;
   if (dir && /^[a-zA-Z]:$/.test(dir)) dir += '\\';
+  /* A file at the POSIX root, "/README.md". */
+  if (!dir && path.length > name.length && /^[\\/]/.test(path)) dir = path[0];
   return dir;
 }
 
@@ -1281,9 +1440,10 @@ async function openInNewWindow(path) {
       zoomHotkeysEnabled: IS_WINDOWS,
     });
     await new Promise((resolve, reject) => {
-      w.once('tauri://created', resolve);
-      w.once('tauri://error', reject);
-      setTimeout(resolve, 3000);
+      /* Neither event inside 3 s: assume it opened rather than open the file twice. */
+      const timer = setTimeout(resolve, 3000);
+      w.once('tauri://created', () => { clearTimeout(timer); resolve(); });
+      w.once('tauri://error', (e) => { clearTimeout(timer); reject(e); });
     });
   } catch (err) {
     toast('Could not open a new window');
@@ -1492,7 +1652,7 @@ function findBarOpen() { return $('#find').classList.contains('on'); }
 function offsetTopInDoc(el) {
   let y = 0;
   let node = el;
-  while (node && node !== els.doc) {
+  while (node && node !== els.doc && node !== els.canvas) {
     y += node.offsetTop;
     node = node.offsetParent;
   }
@@ -1500,12 +1660,16 @@ function offsetTopInDoc(el) {
 }
 
 function clearFind() {
+  const parents = new Set();
   for (const m of findMarks) {
     const parent = m.parentNode;
     if (!parent) continue;
     parent.replaceChild(document.createTextNode(m.textContent), m);
-    parent.normalize();
+    parents.add(parent);
   }
+  /* Once per parent: a paragraph with hundreds of hits would otherwise be
+     re-merged after every single one. */
+  for (const p of parents) p.normalize();
   findMarks = [];
   findIndex = -1;
 }
@@ -1522,7 +1686,7 @@ function focusMatch(i, doScroll = true) {
   const m = findMarks[i];
   if (!m) return;
   if (doScroll) {
-    const top = offsetTopInDoc(m) * scale - els.scroller.clientHeight / 3;
+    const top = (els.canvas.offsetTop || 0) + offsetTopInDoc(m) * scale - els.scroller.clientHeight / 3;
     els.scroller.scrollTo({ top: Math.max(0, top), behavior: 'smooth' });
   }
 }
@@ -1537,6 +1701,9 @@ function runFind(query, scrollToFirst = true) {
       if (!n.nodeValue) return NodeFilter.FILTER_REJECT;
       const p = n.parentElement;
       if (!p || p.classList.contains('anchor')) return NodeFilter.FILTER_REJECT;
+      /* An HTML <mark> cannot draw inside MathML or SVG: wrapping a match there
+         would blank that part of a formula or diagram while Find is open. */
+      if (p.closest('math, svg')) return NodeFilter.FILTER_REJECT;
       return NodeFilter.FILTER_ACCEPT;
     },
   });
@@ -1699,6 +1866,7 @@ function stashScroll() {
   if (!state.id) return;
   state.scrollTop = els.scroller.scrollTop;
   state.scrollLeft = els.scroller.scrollLeft;
+  state.place = captureAnchor();
 }
 
 function activateTab(id) {
@@ -1717,6 +1885,10 @@ function showActiveTab() {
   els.scroller.classList.add('instant');
   els.scroller.scrollTop = state.scrollTop;
   els.scroller.scrollLeft = state.scrollLeft;
+  /* The pixel offset was taken with diagrams drawn; right now they are still
+     source blocks of a different height, so the block-relative place wins. */
+  restoreAnchor(state.place);
+  els.scroller.classList.add('instant');
   const current = captureRenderGuard();
   requestAnimationFrame(() => { if (current()) els.scroller.classList.remove('instant'); });
   updateTitle();
@@ -1895,22 +2067,24 @@ const WIDTHS = ['normal', 'wide', 'full'];
 let width = store.get('width', 'normal');
 function applyWidth(w, announce, save = true) {
   width = WIDTHS.includes(w) ? w : 'normal';
+  const place = captureAnchor();   // before the new width reflows the page
   root.setAttribute('data-width', width);
   if (save) store.set('width', width);
   $('#btn-width').setAttribute('aria-pressed', String(width !== 'normal'));
   $('#btn-width').title = 'Width: ' + width + ' (w)';
-  measure();
+  measure(place);
   if (announce) toast('Width: ' + width);
 }
 
 let font = store.get('font', 'sans');
 function applyFont(f, announce, save = true) {
   font = f === 'serif' ? 'serif' : 'sans';
+  const place = captureAnchor();
   root.setAttribute('data-font', font);
   if (save) store.set('font', font);
   $('#btn-font').setAttribute('aria-pressed', String(font === 'serif'));
   $('#btn-font').title = 'Font: ' + font + ' (f)';
-  measure();
+  measure(place);
   if (announce) toast('Font: ' + font);
 }
 
@@ -1969,6 +2143,14 @@ function syncOutlineActive() {
 els.scroller.addEventListener('scroll', () => {
   const y = els.scroller.scrollTop;
   els.chrome.classList.toggle('scrolled', y > 4);
+  /* Zooming and keeping the reading place move scrollTop too, but the reader
+     did not scroll — so the toolbar (with the zoom %) stays as it is.
+     Likewise while Find or Settings is open right below the toolbar. */
+  if (performance.now() < quietScrollUntil || findBarOpen() || settingsOpen()) {
+    lastScroll = y;
+    syncOutlineActive();
+    return;
+  }
   if (y > 90 && y > lastScroll + 6) els.chrome.classList.add('hidden');
   else if (y < lastScroll - 6 || y <= 90) els.chrome.classList.remove('hidden');
   lastScroll = y;
@@ -1976,7 +2158,7 @@ els.scroller.addEventListener('scroll', () => {
 }, { passive: true });
 
 window.addEventListener('mousemove', (e) => {
-  if (e.clientY < 56) els.chrome.classList.remove('hidden');
+  if (e.clientY < (els.chrome.offsetHeight || 44) + 12) els.chrome.classList.remove('hidden');
 });
 
 /* ---------- printing ----------
@@ -2073,6 +2255,8 @@ window.addEventListener('keydown', (e) => {
     case '[': stepFile(-1); break;
     case ']': stepFile(1); break;
     case ',': toggleSettings(); break;
+    case '=': case '+': zoomStep(1); break;
+    case '-': zoomStep(-1); break;
     case 'o': applyOutline(!outlineOn, true); break;
     case 't': applyTheme(THEMES[(THEMES.indexOf(theme) + 1) % 3], true); break;
     case 'w': applyWidth(WIDTHS[(WIDTHS.indexOf(width) + 1) % 3], true); break;

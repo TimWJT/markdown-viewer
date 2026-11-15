@@ -32,7 +32,13 @@ function pinch(h, { deltaY = -20, ctrlKey = true, clientX = 400, clientY = 300 }
     stopPropagation() {},
   };
   h.window.dispatch('wheel', event);
+  settle(h);
   return event;
+}
+
+/* Wheel zoom eases toward its target over a few frames; run them out. */
+function settle(h) {
+  for (let i = 0; i < 500 && h.run('zoomEaseRaf'); i++) h.flushFrames();
 }
 
 /** Run the pending one-shot timers, as the debounce in persistZoom() uses. */
@@ -51,6 +57,26 @@ test('a trackpad pinch reaches the page as ctrl+wheel and zooms the document', (
      which is the whole reason the document is zoomed with a transform instead
      of the browser's own reflowing zoom. */
   assert.equal(event.defaultPrevented, true, 'the event must be claimed or WebView2 double-zooms');
+});
+
+test('wheel zoom eases over frames instead of jumping per event', () => {
+  /* A trackpad leaves many frames without an event; applying each event
+     directly made the page step and stall. Each event sets a target instead. */
+  const h = createHarness();
+  const before = scaleOf(h);
+  const event = {
+    type: 'wheel', deltaY: -40, deltaMode: 0, ctrlKey: true, metaKey: false, shiftKey: false,
+    clientX: 400, clientY: 300, defaultPrevented: false,
+    preventDefault() { this.defaultPrevented = true; }, stopPropagation() {},
+  };
+  h.window.dispatch('wheel', event);
+  assert.equal(scaleOf(h), before, 'nothing moves until the next frame');
+  h.flushFrames();
+  const partway = scaleOf(h);
+  settle(h);
+  const target = scaleOf(h);
+  assert.ok(partway > before && partway < target, `one frame should go part of the way: ${before} -> ${partway} -> ${target}`);
+  assert.equal(h.run('zoomEaseRaf'), 0, 'the ease stops once it arrives');
 });
 
 test('the wheel listener is registered passive:false and in the capture phase', () => {
@@ -91,7 +117,7 @@ test('pinch scaling is exponential, so small trackpad deltas stay smooth', () =>
 
   for (const s of seen) assert.ok(s > 1, 'each step should still be zooming in');
 
-  const ratio = Math.exp(10 * 0.0022);
+  const ratio = Math.exp(10 * 0.0033);
   for (const s of seen) {
     assert.ok(Math.abs(s - seen[0] * ratio ** seen.indexOf(s)) < 1e-9,
       `each step should be the same ratio, got ${seen.join(', ')}`);
@@ -105,10 +131,10 @@ test('one mouse-wheel notch is a browser-sized step, not a hair trigger', () => 
 
   pinch(h, { deltaY: -100 });
 
-  /* deltaY 100 is a single notch. It has to land near the ~12-25% a browser
-     gives, because the same handler serves ctrl+wheel from a mouse. */
+  /* deltaY 100 is a single notch. It has to be a visible step (~40% here),
+     because the same handler serves ctrl+wheel from a mouse. */
   const s = scaleOf(h);
-  assert.ok(s > 1.1 && s < 1.35, `a wheel notch should be a visible step, got ${s}`);
+  assert.ok(s > 1.1 && s < 1.5, `a wheel notch should be a visible step, got ${s}`);
 });
 
 test('zoom is clamped to the documented range in both directions', () => {
@@ -137,7 +163,7 @@ test('zoom speed scales the response, and 1x is the default', () => {
   const fast = step(createHarness({ saved: { cfg: { zoomSpeed: 2 } } }));
 
   assert.ok(slow < plain && plain < fast, `speed should order the response: 0.5x=${slow}, 1x=${plain}, 2x=${fast}`);
-  assert.ok(Math.abs(plain - Math.exp(30 * 0.0022)) < 1e-9, 'default speed is 1x');
+  assert.ok(Math.abs(plain - Math.exp(30 * 0.0033)) < 1e-9, 'default speed is 1x');
 });
 
 test('a burst of pinch events persists zoom once, not once per event', () => {

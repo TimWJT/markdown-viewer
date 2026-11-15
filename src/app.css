@@ -129,16 +129,16 @@ body {
 #doc a:focus-visible,
 #find input:focus-visible,
 #settings input:focus-visible,
-#settings button:focus-visible,
-#scroller:focus-visible {
+#settings button:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
-/* Tight spots: the tab strip scrolls (so an outset ring is cut off) and the
-   scroller is the whole page, so its ring is drawn inside the viewport. */
+/* Tight spots: the tab strip scrolls, so an outset ring is cut off. */
 .tab-close:focus-visible { outline-offset: 1px; }
 #find input:focus-visible { outline-offset: 1px; }
-#scroller:focus-visible { outline-offset: -3px; }
+/* The reading area is the whole page and holds focus nearly all the time, so
+   any key (zoom, arrows) flashed a blue border round the document. No ring. */
+#scroller:focus, #scroller:focus-visible { outline: none; }
 
 /* ---------- chrome ---------- */
 #bar {
@@ -187,19 +187,17 @@ body {
 #zoomval:hover { background: color-mix(in srgb, var(--fg) 8%, transparent); color: var(--fg); }
 
 /* ---------- layout ---------- */
-#shell { display: flex; height: 100%; padding-top: var(--chrome-h); }
-/* The toolbar slides away on scroll down, so the space it held has to go with
-   it — otherwise 44-78px of dead background sits at the top of the viewport
-   and the document can never scroll under it. #shell follows #chrome as a
-   sibling, so the general sibling selector follows its hidden state without
-   requiring :has() or JavaScript changes. */
-#chrome.hidden ~ #shell { padding-top: 0; }
+/* #shell and #scroller stay full-viewport-height at all times; the space for
+   #chrome lives as padding inside #scroller/#outline/#empty so hiding the
+   toolbar never resizes the scroll container, jumps the text, or clamps
+   scrollTop into a show/hide feedback loop near the bottom of a document. */
+#shell { display: flex; height: 100%; }
 :root[data-tabs="many"] { --chrome-h: 78px; }
 
 #outline {
   width: 250px; flex: none; height: 100%; overflow-y: auto;
   border-right: 1px solid var(--border);
-  padding: 18px 8px 60px 14px;
+  padding: calc(var(--chrome-h) + 18px) 8px 60px 14px;
   display: none;
 }
 :root[data-outline="on"] #outline { display: block; }
@@ -223,6 +221,7 @@ body {
 
 #scroller {
   position: absolute; inset: 0;
+  padding-top: var(--chrome-h);
   overflow: auto;
   overscroll-behavior: contain;
   scroll-behavior: smooth;
@@ -238,6 +237,7 @@ body {
 #canvas { position: relative; }
 
 #doc {
+  position: relative;
   max-width: var(--measure);
   margin: 0;
   padding: 40px 40px 200px;
@@ -245,13 +245,16 @@ body {
   line-height: var(--line-height);
   transform-origin: 0 0;
   will-change: transform;
+  /* zoom writes the transform every wheel event; it must apply instantly */
+  transition: none !important;
 }
 :root[data-width="full"] #doc { max-width: none; }
 
 /* ---------- empty state ---------- */
 #empty {
   position: absolute; inset: 0; display: flex; flex-direction: column;
-  align-items: center; justify-content: center; gap: 18px; padding: 24px;
+  align-items: center; justify-content: center; gap: 18px;
+  padding: calc(var(--chrome-h) + 24px) 24px 24px;
   text-align: center; color: var(--muted);
 }
 #empty.gone { display: none; }
@@ -506,6 +509,9 @@ h1:hover .anchor, h2:hover .anchor, h3:hover .anchor, h4:hover .anchor { opacity
 
 /* ---------- scrollbars ---------- */
 #scroller::-webkit-scrollbar, #outline::-webkit-scrollbar, #doc pre::-webkit-scrollbar { width: 11px; height: 11px; }
+#scroller::-webkit-scrollbar-track, #outline::-webkit-scrollbar-track { margin-top: var(--chrome-h); }
+#chrome.hidden ~ #shell #scroller::-webkit-scrollbar-track,
+#chrome.hidden ~ #shell #outline::-webkit-scrollbar-track { margin-top: 0; }
 #scroller::-webkit-scrollbar-thumb, #outline::-webkit-scrollbar-thumb, #doc pre::-webkit-scrollbar-thumb {
   background: color-mix(in srgb, var(--fg) 18%, transparent);
   border-radius: 8px; border: 3px solid transparent; background-clip: content-box;
@@ -546,8 +552,12 @@ h1:hover .anchor, h2:hover .anchor, h3:hover .anchor, h4:hover .anchor { opacity
      scroller is always smooth — neither is motion the reader asked for. */
   #live.on { animation: none; }
   #scroller { scroll-behavior: auto; }
+  /* Transitions must be 0s, not a tiny duration: transition-property defaults
+     to `all`, so any non-zero duration here makes every property change
+     animate — including #doc's zoom transform, which then flashes the
+     previous size for a frame on each pinch step. 0s creates no transition. */
   *, *::before, *::after {
-    transition-duration: .01ms !important;
+    transition-duration: 0s !important;
     animation-duration: .01ms !important;
     animation-iteration-count: 1 !important;
   }
@@ -558,7 +568,7 @@ h1:hover .anchor, h2:hover .anchor, h3:hover .anchor, h4:hover .anchor { opacity
      with 2+ tabs open every printed page carried a row of tab shapes. */
   #bar, #chrome, #outline, #empty, #drop, #find, #settings, #toast, #update { display: none !important; }
   body, #shell, #stage, #scroller { overflow: visible; height: auto; position: static; }
-  #shell { padding-top: 0; }
+  #shell, #scroller { padding-top: 0; }
   #canvas { width: auto !important; height: auto !important; }
   #doc {
     max-width: none; padding: 0; font-size: 11pt;

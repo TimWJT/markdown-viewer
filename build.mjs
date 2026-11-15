@@ -73,7 +73,13 @@ const tpl = await readFile(join(here, 'src/index.html'), 'utf8');
 //     CSP, which matters for a program that renders untrusted files.
 //   dist-standalone/Markdown Viewer.html -> everything inlined, the standalone
 //     download that works from file:// with no server and no siblings.
+// The standalone file runs in an ordinary browser, where nothing but this CSP stops
+// a document's <img src="https://..."> from phoning home. Scripts and styles are
+// inline; images only from data:/blob: (dropped files), nothing from the network.
+const STANDALONE_CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; " +
+  "img-src data: blob:; media-src data: blob:; font-src data:; form-action 'none'; base-uri 'none'";
 const inlined = tpl
+  .replace('<meta charset="utf-8">', () => `<meta charset="utf-8">\n<meta http-equiv="Content-Security-Policy" content="${STANDALONE_CSP}">`)
   .replace('/*__STARTUP__*/', () => inlineStartup)
   .replace('/*__CSS__*/', () => bundleCss)
   .replace('/*__JS__*/', () => inlineJs);
@@ -83,7 +89,7 @@ const external = tpl
   .replace('<style>/*__CSS__*/</style>', '<link rel="stylesheet" href="app.css">')
   .replace('<script>/*__JS__*/</script>', '<script src="app.js" defer></script>');
 
-if ([external, inlined].some(html => /__(?:STARTUP|CSS|JS)__/.test(html))) {
+if ([external, inlined].some(html => /__(?:STARTUP|CSS|JS)__/.test(html)) || !inlined.includes('Content-Security-Policy')) {
   throw new Error('template markers changed — the build did not substitute');
 }
 

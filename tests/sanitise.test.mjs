@@ -7,7 +7,7 @@ import markedFootnote from 'marked-footnote';
 import { createDomWindow } from './helpers/mini-dom.mjs';
 
 /* The app's security boundary, exercised with the *real* libraries it ships:
- * `DOMPurify.sanitize(marked.parse(text))` in src/main.js:906-907.
+ * `DOMPurify.sanitize(marked.parse(text), DOC_PURIFY)` in render() in src/main.js.
  *
  * DOMPurify will not run in Node unless it is handed a `window`, and no real
  * DOM implementation is installed, so it is given the mini DOM in
@@ -19,8 +19,12 @@ import { createDomWindow } from './helpers/mini-dom.mjs';
 const DOMPurify = createDOMPurify(createDomWindow());
 marked.use(markedFootnote());
 
-/** The app's own call, including the options it passes. */
-const render = text => DOMPurify.sanitize(marked.parse(text), { ADD_ATTR: ['target', 'id'] });
+/** The app's own call, including the options it passes (DOC_PURIFY in src/main.js). */
+const DOC_PURIFY = {
+  ADD_ATTR: ['target', 'id'],
+  FORBID_TAGS: ['style', 'form', 'button', 'textarea', 'select'],
+};
+const render = text => DOMPurify.sanitize(marked.parse(text), DOC_PURIFY);
 
 test('sanitiser: the harness can actually run the real DOMPurify', () => {
   assert.equal(DOMPurify.isSupported, true);
@@ -117,5 +121,15 @@ test('sanitiser: src/main.js actually pipes marked output through DOMPurify', ()
   const source = readFileSync(new URL('../src/main.js', import.meta.url), 'utf8');
   const render = source.slice(source.indexOf('function render(text)'));
   assert.match(render, /const dirty = marked\.parse\(/);
-  assert.match(render, /els\.doc\.innerHTML = DOMPurify\.sanitize\(\s*dirty\s*,\s*\{ ADD_ATTR: \['target', 'id'\] \}\s*\)/);
+  assert.match(render, /els\.doc\.innerHTML = DOMPurify\.sanitize\(\s*dirty\s*,\s*DOC_PURIFY\s*\)/);
+  /* ...and with the same options these tests use. */
+  const opts = source.match(/const DOC_PURIFY = (\{[\s\S]*?\n\});/);
+  assert.ok(opts, 'DOC_PURIFY is defined');
+  assert.deepEqual(Function(`return ${opts[1]}`)(), DOC_PURIFY);
+});
+
+test('sanitiser: <style> and form controls are dropped, task-list checkboxes kept', () => {
+  const html = render('<style>#chrome{display:none}</style>\n\n<form><button>x</button><textarea></textarea><select></select></form>\n\n- [x] done');
+  assert.doesNotMatch(html, /<style|<form|<button|<textarea|<select/i);
+  assert.match(html, /<input[^>]*type="checkbox"/);
 });

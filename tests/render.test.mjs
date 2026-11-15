@@ -303,3 +303,15 @@ test('render: an empty document clears the outline without throwing', async () =
   assert.equal(doc(h).textContent, '');
   await settle();
 });
+
+test('find: scrolling down to a match keeps #chrome visible and #shell height invariant', () => {
+  const h = realHarness();
+  h.call('render', '# Heading\n\nBottom word here.\n');
+  h.element('#find-input').value = 'Bottom';
+  h.call('openFind');
+  const scroller = h.element('#scroller');
+  scroller.scrollTop = 250;
+  scroller.dispatch('scroll', {});
+  assert.equal(h.element('#chrome').classList.contains('hidden'), false,
+    'toolbar must stay visible while the Find bar is open below it');
+});

@@ -390,11 +390,50 @@ async fn claim_external_open(
 }
 
 /// First non-flag argument. Windows passes the document path this way when a
-/// file association launches us.
+/// file association launches us. Something that looks like a flag still counts
+/// when a file by that name exists (`-notes.md`).
 fn first_file_arg<I: IntoIterator<Item = String>>(args: I) -> Option<String> {
     args.into_iter()
         .skip(1)
-        .find(|a| !a.starts_with('-') && !a.is_empty())
+        .find(|a| !a.is_empty() && (!a.starts_with('-') || Path::new(a).is_file()))
+}
+
+/// Biggest text file the viewer opens. Far past any real Markdown document, and
+/// small enough that reading one can't run the machine out of memory.
+const MAX_TEXT_BYTES: u64 = 64 * 1024 * 1024;
+/// Biggest image the `asset:` protocol serves to the document.
+const MAX_IMAGE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Text from a file's bytes: UTF-8 (with or without a BOM) or UTF-16 with a BOM,
+/// as Windows Notepad saves it. Anything else is read as UTF-8 with the
+/// undecodable bytes replaced, so a legacy-encoded file still opens.
+fn decode_text(bytes: &[u8]) -> String {
+    let utf16 = |be: bool| {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| if be { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) })
+            .collect();
+        String::from_utf16_lossy(&units)
+    };
+    match bytes {
+        [0xFF, 0xFE, ..] => utf16(false),
+        [0xFE, 0xFF, ..] => utf16(true),
+        [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
+fn read_text(path: &str) -> Result<String, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("{path}: {e}"))?;
+    if meta.len() > MAX_TEXT_BYTES {
+        return Err(format!(
+            "{path}: too big to open ({} MB; the limit is {} MB)",
+            meta.len() / (1024 * 1024),
+            MAX_TEXT_BYTES / (1024 * 1024)
+        ));
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    Ok(decode_text(&bytes))
 }
 
 // A sync command runs inline on the WebView2 UI thread, so every one of these
@@ -403,7 +442,7 @@ fn first_file_arg<I: IntoIterator<Item = String>>(args: I) -> Option<String> {
 #[tauri::command]
 async fn read_text_file(path: String) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))
+        read_text(&path)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -628,6 +667,13 @@ fn asset_response(uri_path: &str, home: Option<PathBuf>) -> tauri::http::Respons
     if !is_under(&real, &real_home) {
         return status(403);
     }
+    // Only images, and not absurdly large ones: an <img> is all this serves.
+    if image_mime(&real) == "application/octet-stream" {
+        return status(403);
+    }
+    if std::fs::metadata(&real).map(|m| m.len() > MAX_IMAGE_BYTES).unwrap_or(true) {
+        return status(413);
+    }
     match std::fs::read(&real) {
         Ok(bytes) => tauri::http::Response::builder()
             .header("Content-Type", image_mime(&real))
@@ -682,6 +728,35 @@ mod asset_tests {
             assert_eq!(local_image_path("/home/tim/../other/x.png", &home()), None);
             assert_eq!(local_image_path("/home/timothy/x.png", &home()), None);
         }
+    }
+}
+
+#[cfg(test)]
+mod text_tests {
+    use super::*;
+
+    #[test]
+    fn decodes_utf8_utf16_and_legacy_bytes() {
+        assert_eq!(decode_text(b"# Hi"), "# Hi");
+        assert_eq!(decode_text(b"\xEF\xBB\xBF# Hi"), "# Hi");
+        assert_eq!(decode_text(&[0xFF, 0xFE, b'#', 0, b' ', 0, b'H', 0]), "# H");
+        assert_eq!(decode_text(&[0xFE, 0xFF, 0, b'#', 0, b'H']), "#H");
+        // Windows-1252 "café" isn't UTF-8: it still opens, with a replacement mark.
+        assert_eq!(decode_text(b"caf\xE9"), "caf\u{FFFD}");
+    }
+
+    #[test]
+    fn flags_are_skipped_unless_a_file_has_that_name() {
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(first_file_arg(args(&["app", "--flag", "doc.md"])), Some("doc.md".into()));
+        assert_eq!(first_file_arg(args(&["app", "-x"])), None);
+        let dir = std::env::temp_dir().join(format!("mdv-arg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("-notes.md");
+        std::fs::write(&file, "x").unwrap();
+        let name = file.to_string_lossy().into_owned();
+        assert_eq!(first_file_arg(args(&["app", &name])), Some(name.clone()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
