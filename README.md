@@ -6,9 +6,11 @@ The whole UI is one self-contained HTML file — parser, sanitiser, syntax highl
 
 ## Download
 
-### [→ Download the latest version](https://github.com/TimWJT/markdown-viewer/releases/latest)
+### [⬇️ Download Markdown Viewer for Windows](https://github.com/TimWJT/markdown-viewer/releases/latest)
 
-On that page, open **Assets** and pick **one** file — the rest can be ignored:
+**Recommended for most people.** On that page, click **Download Markdown Viewer for Windows** at the top, then open the file it downloads.
+
+**Other downloads** (Mac, Linux, no-install): on the same page, open **Assets** and pick **one** file — the rest can be ignored:
 
 | Your computer | Download the file ending in |
 |---------------|-----------------------------|

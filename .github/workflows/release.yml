@@ -57,6 +57,11 @@ jobs:
         run: npm test
         timeout-minutes: 2
 
+      - name: Version for the download link
+        id: ver
+        shell: bash
+        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
       - uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
         if: startsWith(github.ref, 'refs/tags/')
         env:
@@ -70,7 +75,12 @@ jobs:
           tagName: ${{ github.ref_name }}
           releaseName: 'Markdown Viewer ${{ github.ref_name }}'
           releaseBody: |
-            ## Which file do I download?
+            ## ⬇️ [Download Markdown Viewer for Windows](https://github.com/TimWJT/markdown-viewer/releases/download/${{ github.ref_name }}/Markdown.Viewer_${{ steps.ver.outputs.version }}_x64-setup.exe)
+
+            **Recommended for most people.** Once it has downloaded, open the file and follow the steps.
+            On a Mac or Linux, or want a different file? See **Other downloads** below.
+
+            ## Other downloads
 
             Pick **one** file from **Assets** below. You can ignore everything else.
 
